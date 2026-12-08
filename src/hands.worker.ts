@@ -13,8 +13,8 @@ import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 
 type VisionFileset = Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>;
 
-const SELF_MODEL_URL = '/mediapipe/hand_landmarker.task';
-const SELF_WASM_URL = '/mediapipe/wasm';
+const SELF_MODEL_URL = new URL('../mediapipe/hand_landmarker.task', self.location.href).href;
+const SELF_WASM_URL = new URL('../mediapipe/wasm', self.location.href).href;
 
 const CDN_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
