@@ -1,11 +1,19 @@
 import './style.css';
 import './styles/premium-one-pager.css';
 import { resolveAnchors, type AnchorPair } from './anchors';
-import { DemoHands } from './demo';
+import { PlaygroundHands, type DemoPinch } from './demo';
+import { DEFAULT_FORM_INDEX, FORM_PROFILES } from './forms';
 import { HandTracker } from './hands';
 import { applyDom, lang, setLang, t } from './i18n';
+import {
+  discreteForEvent,
+  isTextEntryTarget,
+  keyboardFamilyForCode,
+  ownsKey,
+} from './input';
 import { initPremiumOnePager } from './lib/premium-one-pager';
-import { PrismScene, type ShadeMode } from './scene';
+import { PrismScene, type ScenePose, type ShadeMode } from './scene';
+import type { Landmark } from './landmarks';
 
 // Apply i18n to static DOM before any interaction
 applyDom();
@@ -24,6 +32,8 @@ const video = document.querySelector<HTMLVideoElement>('#video')!;
 const canvas = document.querySelector<HTMLCanvasElement>('#overlay')!;
 const topbar = document.querySelector<HTMLElement>('#topbar')!;
 const statusEl = document.querySelector<HTMLElement>('#status')!;
+const cameraProgress = document.querySelector<HTMLElement>('#camera-progress')!;
+const cameraProgressBar = document.querySelector<HTMLElement>('#camera-progress-bar')!;
 const anglesReadout = document.querySelector<HTMLDivElement>('#angles-readout')!;
 const labelsRoot = document.querySelector<HTMLDivElement>('#angle-labels')!;
 const btnCam = document.querySelector<HTMLButtonElement>('#btn-cam')!;
@@ -46,6 +56,12 @@ const btnAbout = document.querySelector<HTMLButtonElement>('#btn-about')!;
 const aboutPanel = document.querySelector<HTMLElement>('#about-panel')!;
 const aboutClose = document.querySelector<HTMLButtonElement>('#about-close')!;
 const aboutBackdrop = document.querySelector<HTMLDivElement>('#about-backdrop')!;
+const gestureHint = document.querySelector<HTMLDivElement>('#gesture-hint')!;
+const hintText = document.querySelector<HTMLSpanElement>('#hint-text')!;
+const toast = document.querySelector<HTMLDivElement>('#toast')!;
+const toastText = document.querySelector<HTMLSpanElement>('#toast-text')!;
+const toastAction = document.querySelector<HTMLButtonElement>('#toast-action')!;
+const formChips = Array.from(document.querySelectorAll<HTMLButtonElement>('.form-chip'));
 
 const params = new URLSearchParams(location.search);
 const debugTelemetry = params.get('debug') === '1';
@@ -84,6 +100,7 @@ function initDynamicStrings(): void {
     [t('loadingGeneric'), t('shortLoading')],
     [t('requestingCamera'), t('shortCamera')],
     [t('statusShowHand'), t('shortShowHand')],
+    [t('statusNoHands'), t('shortShowHand')],
     [t('statusSpread'), t('shortSpread')],
     [t('statusTracking'), t('shortTracking')],
     [t('statusShareHint'), t('shortSnapIt')],
@@ -94,22 +111,25 @@ function initDynamicStrings(): void {
     [t('statusNoCam'), t('shortNoCam')],
     [t('statusCamBusy'), t('shortCamBusy')],
     [t('statusCamFail'), t('shortCamFail')],
+    [t('statusFrozen'), t('statusFrozen')],
     [DEMO_STATUS_FULL, DEMO_STATUS_SHORT],
     [t('demoFullDesktop'), DEMO_STATUS_SHORT],
   ];
 }
 /** Keep in emitted JS so Cloudflare custom-domain asset URLs rotate after cache poison. */
-const BUILD_ID = 'module-wasm-loader-2026-07-28c';
+const BUILD_ID = 'module-wasm-loader-2026-12-08-w2';
 if (typeof document !== 'undefined') {
   document.documentElement.dataset.build = BUILD_ID;
 }
 
-const demo = new DemoHands(app);
+const demo = new PlaygroundHands(app);
 
 if (cleanCapture) {
   document.documentElement.classList.add('capture-clean');
   hud.classList.add('capture-hidden');
   hudScrim.classList.add('capture-hidden');
+  gestureHint.classList.add('capture-hidden');
+  toast.classList.add('capture-hidden');
 }
 
 function showWebGlFallback(): void {
@@ -126,6 +146,7 @@ function showWebGlFallback(): void {
 let scene: PrismScene | null = null;
 try {
   scene = new PrismScene(canvas);
+  scene.setReducedMotion(prefersReducedMotion);
 } catch (err) {
   console.error(err);
   showWebGlFallback();
@@ -139,16 +160,38 @@ function startApp(scene: PrismScene): void {
 
 let tracker: HandTracker | null = null;
 
-type InputMode = 'demo' | 'camera';
+type InputMode = 'playground' | 'camera';
 type BrandState = 'intro' | 'loading' | 'idle' | 'active';
-const SHADE_CYCLE: ShadeMode[] = ['hybrid', 'holo', 'normal'];
+type DeviceMode = 'pointer' | 'touch' | 'keyboard-wasd' | 'keyboard-arrows' | 'camera';
+type CameraIssue = 'blocked' | 'noCam' | 'busy' | 'fail';
+type VisualSource = 'none' | 'playground' | 'camera';
 
-let inputMode: InputMode = 'demo';
+type HoloSnapshot = {
+  pinch: DemoPinch;
+  pose: ScenePose;
+  formIndex: number;
+};
+
+type BlendState = {
+  fromLeft: Landmark[];
+  fromRight: Landmark[];
+  startedAt: number;
+  duration: number;
+};
+
+const SHADE_CYCLE: ShadeMode[] = ['hybrid', 'holo', 'normal'];
+const initialForm = FORM_PROFILES[DEFAULT_FORM_INDEX];
+
+let inputMode: InputMode = 'playground';
 let lastAngles: number[] = [];
 let revealed = false;
 let cameraStarting = false;
+let cameraLiveAt = 0;
+let cameraHadAnchor = false;
 let showAngles = false;
 let shadeMode: ShadeMode = 'hybrid';
+let formIndex = DEFAULT_FORM_INDEX;
+let pose: ScenePose = { ...initialForm.pose, roll: 0 };
 
 let camLeft: AnchorPair['left'] | null = null;
 let camRight: AnchorPair['right'] | null = null;
@@ -159,12 +202,25 @@ let shareHintShown = false;
 let shareHintUntil = 0;
 let aboutOpen = false;
 let hudExpanded = defaultHudExpanded;
-let brandState: BrandState = 'loading';
+let brandState: BrandState = 'idle';
 let introStage = !motionCapture;
 let introAttracting = !motionCapture && !prefersReducedMotion;
-/** Full status for expanded island; short label for collapsed pill. */
-let statusFull = t('loadingGeneric');
-let statusShort = t('shortLoading');
+let statusFull = START_STATUS_FULL ?? '';
+let statusShort = START_STATUS_SHORT ?? '';
+let deviceMode: DeviceMode = isCoarsePointer ? 'touch' : 'pointer';
+let hintUntil = performance.now() + 7200;
+let undoSnapshot: HoloSnapshot | null = null;
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+let toastActionHandler: (() => void) | null = null;
+let toastTextKey: Parameters<typeof t>[0] | null = null;
+let toastActionKey: Parameters<typeof t>[0] | null = null;
+let keysDown = new Set<string>();
+let spaceFrozen = false;
+let frozenPair: { left: Landmark[]; right: Landmark[] } | null = null;
+let visualSource: VisualSource = 'none';
+let visualPair: { left: Landmark[]; right: Landmark[] } | null = null;
+let blend: BlendState | null = null;
+let lastFrameAt = performance.now();
 
 function setBrandState(next: BrandState): void {
   if (brandState === next) return;
@@ -188,12 +244,155 @@ function shortenStatus(full: string): string {
   for (const [long, short] of SHORT_LABEL) {
     if (full === long) return short;
   }
-  return full.length > 14 ? `${full.slice(0, 12)}…` : full;
+  return full.length > 18 ? `${full.slice(0, 16)}…` : full;
+}
+
+function setCameraProgress(ratio: number | null): void {
+  cameraProgress.classList.toggle('active', ratio !== null);
+  cameraProgressBar.style.transform = `scaleX(${ratio ?? 0})`;
 }
 
 function setChip(el: HTMLButtonElement, on: boolean): void {
   el.classList.toggle('active', on);
   el.setAttribute('aria-pressed', on ? 'true' : 'false');
+}
+
+function clonePose(value: ScenePose): ScenePose {
+  return { ...value };
+}
+
+function captureSnapshot(): HoloSnapshot {
+  return {
+    pinch: demo.snapshot(),
+    pose: clonePose(pose),
+    formIndex,
+  };
+}
+
+function updateFormChips(): void {
+  for (const chip of formChips) {
+    const active = Number(chip.dataset.form) === formIndex;
+    chip.classList.toggle('active', active);
+    chip.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+}
+
+function applyForm(index: number, opts: { snapPinch?: boolean; pulse?: boolean } = {}): void {
+  formIndex = ((index % FORM_PROFILES.length) + FORM_PROFILES.length) % FORM_PROFILES.length;
+  const profile = FORM_PROFILES[formIndex];
+  scene.setFormProfile(profile);
+  if (opts.snapPinch !== false && inputMode === 'playground') {
+    demo.applyShape(profile.pinch);
+  }
+  pose = { ...pose, ...profile.pose, roll: pose.roll };
+  scene.setPose(pose);
+  updateFormChips();
+  document.documentElement.dataset.form = profile.key;
+  if (opts.pulse !== false) scene.pulse(0.55);
+}
+
+function restoreSnapshot(snapshot: HoloSnapshot): void {
+  formIndex = snapshot.formIndex;
+  const profile = FORM_PROFILES[formIndex];
+  scene.setFormProfile(profile);
+  demo.restore(snapshot.pinch);
+  pose = clonePose(snapshot.pose);
+  scene.setPose(pose);
+  updateFormChips();
+  document.documentElement.dataset.form = profile.key;
+  scene.pulse(0.5);
+}
+
+function showToast(
+  text: string,
+  action?: { label: string; run: () => void },
+  duration = 5600,
+  textKey: Parameters<typeof t>[0] | null = null,
+  actionKey: Parameters<typeof t>[0] | null = null,
+): void {
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTextKey = textKey;
+  toastActionKey = action ? actionKey : null;
+  toastText.textContent = textKey ? t(textKey) : text;
+  toastActionHandler = action?.run ?? null;
+  if (action) {
+    toastAction.textContent = actionKey ? t(actionKey) : action.label;
+    toastAction.classList.remove('hidden');
+  } else {
+    toastAction.classList.add('hidden');
+  }
+  toast.classList.remove('hidden');
+  toastTimer = setTimeout(() => {
+    toast.classList.add('hidden');
+    toastTimer = null;
+  }, duration);
+}
+
+function repaintToast(): void {
+  if (toast.classList.contains('hidden')) return;
+  if (toastTextKey) toastText.textContent = t(toastTextKey);
+  if (toastActionKey && toastActionHandler) toastAction.textContent = t(toastActionKey);
+}
+
+function syncChromeOffsets(): void {
+  const height = hud.getBoundingClientRect().height || 42;
+  document.documentElement.style.setProperty('--hud-clearance', `${Math.ceil(height)}px`);
+}
+
+function resetHologram(): void {
+  undoSnapshot = captureSnapshot();
+  const profile = FORM_PROFILES[DEFAULT_FORM_INDEX];
+  formIndex = DEFAULT_FORM_INDEX;
+  demo.restore({
+    left: { x: 0.5 - profile.pinch.span * 0.5, y: 0.54 },
+    right: { x: 0.5 + profile.pinch.span * 0.5, y: 0.54 },
+    open: profile.pinch.open,
+    spread: profile.pinch.spread,
+  });
+  pose = { ...profile.pose, roll: 0 };
+  scene.setPose(pose);
+  scene.setFormProfile(profile);
+  updateFormChips();
+  scene.pulse(0.75);
+  showToast(
+    t('toastReset'),
+    {
+      label: t('toastUndo'),
+      run: () => {
+        if (undoSnapshot) restoreSnapshot(undoSnapshot);
+      },
+    },
+    5600,
+    'toastReset',
+    'toastUndo',
+  );
+}
+
+function undoLastReset(): void {
+  if (!undoSnapshot) {
+    showToast(t('toastUndoMissing'), undefined, 2400, 'toastUndoMissing');
+    return;
+  }
+  restoreSnapshot(undoSnapshot);
+  undoSnapshot = null;
+  toast.classList.add('hidden');
+}
+
+function paintHint(stayVisible = false): void {
+  if (stayVisible) hintUntil = performance.now() + 5200;
+  let key: Parameters<typeof t>[0];
+  if (inputMode === 'camera') key = 'hintCamera';
+  else if (cameraStarting) key = 'hintLoading';
+  else if (deviceMode === 'touch') key = 'hintTouch';
+  else if (deviceMode === 'keyboard-wasd' || deviceMode === 'keyboard-arrows') key = 'hintKeyboard';
+  else key = 'hintPointer';
+  hintText.textContent = t(key);
+  gestureHint.classList.toggle('hidden', performance.now() > hintUntil);
+}
+
+function noteDevice(mode: DeviceMode): void {
+  deviceMode = mode;
+  paintHint(true);
 }
 
 const ABOUT_FADE_MS = 300;
@@ -245,6 +444,9 @@ function setHudExpanded(open: boolean): void {
   if (open) hudPanel.removeAttribute('hidden');
   else hudPanel.setAttribute('hidden', '');
   const useScrim = open && (isCoarsePointer || window.innerWidth < 768);
+  scene.setLayoutLift(open ? (isCoarsePointer || window.innerWidth < 768 ? 0.46 : 0.24) : 0);
+  requestAnimationFrame(syncChromeOffsets);
+  window.setTimeout(syncChromeOffsets, 310);
   hudScrim.classList.toggle('hidden', !useScrim);
   hudScrim.setAttribute('aria-hidden', useScrim ? 'false' : 'true');
   paintStatus();
@@ -252,37 +454,76 @@ function setHudExpanded(open: boolean): void {
 
 function setInputMode(mode: InputMode): void {
   inputMode = mode;
-  setChip(btnDemo, mode === 'demo');
+  app.dataset.input = mode;
+  setChip(btnDemo, mode === 'playground');
   syncCamButtons();
-  demo.setEnabled(mode === 'demo');
+  demo.setEnabled(mode === 'playground');
   video.classList.toggle('live', mode === 'camera');
-  if (mode === 'demo') {
+  if (mode === 'playground') {
+    cameraHadAnchor = false;
     setStatus(DEMO_STATUS_FULL, DEMO_STATUS_SHORT);
     if (!cameraStarting) setBrandState('idle');
+  } else {
+    cameraLiveAt = performance.now();
+    noteDevice('camera');
   }
+  paintHint(true);
 }
 
 function liveVideoStream(): MediaStream | null {
   const existing = video.srcObject as MediaStream | null;
   if (!existing) return null;
-  const live = existing.getVideoTracks().some((t) => t.readyState === 'live');
+  const live = existing.getVideoTracks().some((track) => track.readyState === 'live');
   return live ? existing : null;
 }
 
-function setCameraPermissionStatus(err: unknown): void {
+function cameraIssue(err: unknown): CameraIssue {
   const name = err instanceof DOMException ? err.name : '';
-  const denied = name === 'NotAllowedError' || /NotAllowed|Permission|denied/i.test(String(err));
-  const missing = name === 'NotFoundError' || /NotFound|no camera|DevicesNotFound/i.test(String(err));
-  const busy = name === 'NotReadableError' || /NotReadable|track|in use/i.test(String(err));
-  setStatus(
-    denied
-      ? t('statusCamBlocked')
-      : missing
-        ? t('statusNoCam')
-        : busy
-          ? t('statusCamBusy')
-          : t('statusCamFail'),
-    denied ? t('shortBlocked') : missing ? t('shortNoCam') : busy ? t('shortCamBusy') : t('shortCamFail'),
+  const text = err instanceof Error ? `${err.name} ${err.message}` : String(err);
+  if (name === 'NotAllowedError' || /NotAllowed|Permission|denied/i.test(text)) return 'blocked';
+  if (name === 'NotFoundError' || /NotFound|no camera|DevicesNotFound|mediaDevices/i.test(text)) return 'noCam';
+  if (name === 'NotReadableError' || /NotReadable|track|in use/i.test(text)) return 'busy';
+  return 'fail';
+}
+
+function setCameraPermissionStatus(issue: CameraIssue): void {
+  const fullKey =
+    issue === 'blocked'
+      ? 'statusCamBlocked'
+      : issue === 'noCam'
+        ? 'statusNoCam'
+        : issue === 'busy'
+          ? 'statusCamBusy'
+          : 'statusCamFail';
+  const shortKey =
+    issue === 'blocked'
+      ? 'shortBlocked'
+      : issue === 'noCam'
+        ? 'shortNoCam'
+        : issue === 'busy'
+          ? 'shortCamBusy'
+          : 'shortCamFail';
+  setStatus(t(fullKey), t(shortKey));
+}
+
+function cameraToastKey(issue: CameraIssue): Parameters<typeof t>[0] {
+  if (issue === 'blocked') return 'toastCameraBlocked';
+  if (issue === 'noCam') return 'toastNoCam';
+  if (issue === 'busy') return 'toastCamBusy';
+  return 'toastCamFail';
+}
+
+function showCameraRecoveryToast(issue: CameraIssue): void {
+  const key = cameraToastKey(issue);
+  showToast(
+    t(key),
+    {
+      label: t('toastRetry'),
+      run: () => void enableCamera(),
+    },
+    6800,
+    key,
+    'toastRetry',
   );
 }
 
@@ -292,24 +533,41 @@ async function enableCamera(): Promise<void> {
   setBrandState('loading');
   btnCam.disabled = true;
   syncCamButtons();
+  paintHint(true);
   let acquired: MediaStream | null = null;
   let keepStream = false;
   let progressIv: ReturnType<typeof setInterval> | null = null;
   try {
     if (!tracker) tracker = new HandTracker();
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error('NotFoundError: mediaDevices camera API unavailable');
+    }
 
     let modelDone = false;
     let camDone = !!liveVideoStream();
     const paintProgress = () => {
+      let ratio = 0.08;
       if (!modelDone) {
         const stage = tracker?.initProgress;
-        if (stage === 'wasm') setStatus(t('loadingWasm'), t('shortWasm'));
-        else if (stage === 'model') setStatus(t('loadingModel'), t('shortModel'));
-        else if (stage === 'init') setStatus(t('loadingInit'), t('shortLoading'));
-        else setStatus(t('loadingGeneric'), t('shortLoading'));
+        if (stage === 'wasm') {
+          ratio = 0.22;
+          setStatus(t('loadingWasm'), t('shortWasm'));
+        } else if (stage === 'model') {
+          ratio = 0.52;
+          setStatus(t('loadingModel'), t('shortModel'));
+        } else if (stage === 'init') {
+          ratio = 0.7;
+          setStatus(t('loadingInit'), t('shortLoading'));
+        } else {
+          setStatus(t('loadingGeneric'), t('shortLoading'));
+        }
       } else if (!camDone) {
+        ratio = 0.84;
         setStatus(t('requestingCamera'), t('shortCamera'));
+      } else {
+        ratio = 0.94;
       }
+      setCameraProgress(ratio);
     };
     paintProgress();
     progressIv = setInterval(paintProgress, 250);
@@ -355,6 +613,8 @@ async function enableCamera(): Promise<void> {
       acquired = stream;
       await trackerInstance.adoptStream(video, stream);
       keepStream = true;
+      setCameraProgress(1);
+      window.setTimeout(() => setCameraProgress(null), 360);
       setInputMode('camera');
       setStatus(t('statusShowHand'), t('shortShowHand'));
       setBrandState('idle');
@@ -362,50 +622,53 @@ async function enableCamera(): Promise<void> {
     }
 
     if (sResult.status === 'rejected') {
-      console.error(sResult.reason);
-      setInputMode('demo');
+      const issue = cameraIssue(sResult.reason);
+      setInputMode('playground');
       setBrandState('idle');
       introAttracting = false;
-      setCameraPermissionStatus(sResult.reason);
+      setCameraPermissionStatus(issue);
+      showCameraRecoveryToast(issue);
       return;
     }
 
-    // Camera OK, model failed — keep stream, fall back to Demo; Retry reloads model.
-    console.error(tResult.status === 'rejected' ? tResult.reason : 'model init failed');
+    console.warn('[HoloPinch] hand model init failed', tResult.status === 'rejected' ? tResult.reason : 'unknown');
     const stream: MediaStream = sResult.value;
-    acquired = stream;
-    const prev = video.srcObject as MediaStream | null;
-    if (prev && prev !== stream) {
-      prev.getTracks().forEach((tr) => tr.stop());
-    }
-    video.srcObject = stream;
-    try {
-      await video.play();
-    } catch {
-      /* autoplay may fail; stream still held for retry */
-    }
-    keepStream = true;
-    setInputMode('demo');
+    stream.getTracks().forEach((track) => track.stop());
+    acquired = null;
+    setInputMode('playground');
     setBrandState('idle');
     introAttracting = false;
     setStatus(t('statusModelFail'), t('shortModelFail'));
+    showToast(
+      t('toastModelFail'),
+      {
+        label: t('toastRetry'),
+        run: () => void enableCamera(),
+      },
+      6800,
+      'toastModelFail',
+      'toastRetry',
+    );
   } catch (err) {
-    console.error(err);
     if (acquired && !keepStream) {
-      acquired.getTracks().forEach((tr) => tr.stop());
+      acquired.getTracks().forEach((track) => track.stop());
     }
-    setInputMode('demo');
+    const issue = cameraIssue(err);
+    setInputMode('playground');
     setBrandState('idle');
     introAttracting = false;
-    setCameraPermissionStatus(err);
+    setCameraPermissionStatus(issue);
+    showCameraRecoveryToast(issue);
   } finally {
     if (progressIv) clearInterval(progressIv);
     if (acquired && !keepStream) {
-      acquired.getTracks().forEach((tr) => tr.stop());
+      acquired.getTracks().forEach((track) => track.stop());
     }
     cameraStarting = false;
     btnCam.disabled = false;
+    if (!keepStream) setCameraProgress(null);
     syncCamButtons();
+    paintHint(true);
   }
 }
 
@@ -415,35 +678,47 @@ function disableCamera(): void {
   camRight = null;
   lastHandsSeen = 0;
   lastTipCount = 0;
-  setInputMode('demo');
+  setInputMode('playground');
   setBrandState('idle');
-  setStatus(START_STATUS_FULL, START_STATUS_SHORT);
+  setStatus(DEMO_STATUS_FULL, DEMO_STATUS_SHORT);
+}
+
+function toggleCamera(): void {
+  if (inputMode === 'camera') disableCamera();
+  else void enableCamera();
+}
+
+async function enableCameraWhenAlreadyGranted(): Promise<void> {
+  if (skipAutoCamera || !navigator.permissions?.query) return;
+  try {
+    const permission = await navigator.permissions.query({ name: 'camera' as PermissionName });
+    if (permission.state === 'granted') void enableCamera();
+  } catch {
+    /* permission query is optional */
+  }
 }
 
 // Language switcher: client-side swap, no page reload → no model re-fetch
 const btnLang = document.querySelector<HTMLButtonElement>('#btn-lang')!;
-btnLang.addEventListener('click', () => {
-  setLang(lang() === 'zh' ? 'en' : 'zh');
+
+function refreshLocale(): void {
   initDynamicStrings();
   syncCamButtons();
   chipShade.textContent = SHADE_LABEL[shadeMode];
-  // Re-paint current status in new locale
-  if (inputMode === 'demo') {
-    setStatus(DEMO_STATUS_FULL, DEMO_STATUS_SHORT);
-  } else {
-    setStatus(t('statusShowHand'), t('shortShowHand'));
-  }
+  paintHint(true);
+  repaintToast();
+  if (spaceFrozen) setStatus(t('statusFrozen'), t('statusFrozen'));
+  else if (inputMode === 'playground') setStatus(DEMO_STATUS_FULL, DEMO_STATUS_SHORT);
+  else setStatus(t('statusShowHand'), t('shortShowHand'));
+}
+
+btnLang.addEventListener('click', () => {
+  setLang(lang() === 'zh' ? 'en' : 'zh');
+  refreshLocale();
 });
 
-btnCam.addEventListener('click', () => {
-  if (inputMode === 'camera') disableCamera();
-  else void enableCamera();
-});
-
-btnCamQuick.addEventListener('click', () => {
-  if (inputMode === 'camera') disableCamera();
-  else void enableCamera();
-});
+btnCam.addEventListener('click', toggleCamera);
+btnCamQuick.addEventListener('click', toggleCamera);
 
 btnCamCompact.addEventListener('click', () => {
   if (inputMode === 'camera') disableCamera();
@@ -451,8 +726,14 @@ btnCamCompact.addEventListener('click', () => {
 
 btnDemo.addEventListener('click', () => {
   if (inputMode === 'camera') disableCamera();
-  else setInputMode('demo');
+  else setInputMode('playground');
 });
+
+for (const chip of formChips) {
+  chip.addEventListener('click', () => {
+    applyForm(Number(chip.dataset.form));
+  });
+}
 
 chipAngles.addEventListener('click', () => {
   showAngles = !showAngles;
@@ -514,6 +795,12 @@ aboutClose.addEventListener('click', () => {
   setAboutOpen(false);
 });
 
+toastAction.addEventListener('click', () => {
+  const run = toastActionHandler;
+  toast.classList.add('hidden');
+  if (run) run();
+});
+
 document.addEventListener('visibilitychange', () => {
   const stream = video.srcObject as MediaStream | null;
   if (!stream || inputMode !== 'camera') return;
@@ -529,22 +816,99 @@ hudScrim.addEventListener('click', () => {
   setHudExpanded(false);
 });
 
+demo.pointMapper = (x, y) => scene.screenToNormalized(x, y);
+demo.onUserAction = (kind) => {
+  introStage = false;
+  introAttracting = false;
+  noteDevice(kind === 'touch' ? 'touch' : 'pointer');
+  if (inputMode === 'playground') setBrandState('active');
+};
+demo.onSpin = (delta) => {
+  if (inputMode !== 'playground') return;
+  pose.roll = clamp(pose.roll + delta, -0.9, 0.9);
+  scene.setPose(pose);
+};
+
 app.addEventListener(
   'pointerdown',
   () => {
     if (!introStage) return;
     introStage = false;
     introAttracting = false;
-    if (inputMode === 'demo') setBrandState('idle');
+    if (inputMode === 'playground') setBrandState('idle');
   },
   { passive: true },
 );
 
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function startFreeze(): void {
+  if (spaceFrozen) return;
+  spaceFrozen = true;
+  frozenPair = visualPair
+    ? {
+        left: visualPair.left.map((p) => ({ ...p })),
+        right: visualPair.right.map((p) => ({ ...p })),
+      }
+    : null;
+  scene.setFrozen(true);
+  setStatus(t('statusFrozen'), t('statusFrozen'));
+}
+
+function releaseFreeze(): void {
+  if (!spaceFrozen) return;
+  spaceFrozen = false;
+  frozenPair = null;
+  scene.setFrozen(false);
+  scene.pulse(1);
+  if (inputMode === 'playground') setStatus(DEMO_STATUS_FULL, DEMO_STATUS_SHORT);
+  else setStatus(t('statusTracking'), t('shortTracking'));
+}
+
 window.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') {
+  if (isTextEntryTarget(e.target)) return;
+  keysDown.add(e.code);
+  if (ownsKey(e)) e.preventDefault();
+
+  if (e.code === 'Escape') {
     if (aboutOpen) setAboutOpen(false);
     else if (hudExpanded) setHudExpanded(false);
+    return;
   }
+
+  const family = keyboardFamilyForCode(e.code);
+  if (family) noteDevice(family === 'wasd' ? 'keyboard-wasd' : 'keyboard-arrows');
+
+  if (e.repeat) return;
+  const action = discreteForEvent(e);
+  if (!action) return;
+
+  if (action === 'pulse-start') startFreeze();
+  else if (action === 'reset') resetHologram();
+  else if (action === 'camera') toggleCamera();
+  else if (action === 'hud') setHudExpanded(!hudExpanded);
+  else if (action === 'language') {
+    setLang(lang() === 'zh' ? 'en' : 'zh');
+    refreshLocale();
+  } else if (action === 'undo') undoLastReset();
+  else if (action === 'form-prev') applyForm(formIndex - 1);
+  else if (action === 'form-next') applyForm(formIndex + 1);
+  else if (action.startsWith('form-')) applyForm(Number(action.slice(-1)) - 1);
+});
+
+window.addEventListener('keyup', (e) => {
+  keysDown.delete(e.code);
+  if (e.code === 'Space') {
+    e.preventDefault();
+    releaseFreeze();
+  }
+});
+
+window.addEventListener('blur', () => {
+  keysDown = new Set();
+  releaseFreeze();
 });
 
 const labelPool: HTMLDivElement[] = Array.from({ length: 4 }, () => {
@@ -576,31 +940,154 @@ function paintLabels(
 
 /** 5s loop: hands settle → card → crystal bar → angles readable → reset. */
 function driveMotionCapture(nowMs: number): void {
-  const t = (nowMs % 5000) / 5000;
-  const wave = 0.5 - 0.5 * Math.cos(t * Math.PI * 2);
+  const time = (nowMs % 5000) / 5000;
+  const wave = 0.5 - 0.5 * Math.cos(time * Math.PI * 2);
   const bar = Math.min(1, Math.max(0, (wave - 0.15) / 0.7));
   const midX = 0.5;
   const half = 0.12 + bar * 0.2;
-  const y = 0.52 + Math.sin(t * Math.PI * 2) * 0.02;
+  const y = 0.52 + Math.sin(time * Math.PI * 2) * 0.02;
   demo.pinch.left = { x: midX - half, y: y + 0.01 };
   demo.pinch.right = { x: midX + half, y: y - 0.01 };
   demo.pinch.open = 0.07 + bar * 0.16;
   demo.pinch.spread = 0.35 + bar * 0.75;
 }
 
+function driveAmbientAttract(nowMs: number): void {
+  if (demo.interacting) return;
+  const profile = FORM_PROFILES[formIndex];
+  const sway = Math.sin(nowMs * 0.00055) * 0.018;
+  const lift = Math.sin(nowMs * 0.0008 + 0.7) * 0.012;
+  demo.pinch.left.x = 0.5 - profile.pinch.span * 0.5 + sway;
+  demo.pinch.right.x = 0.5 + profile.pinch.span * 0.5 + sway;
+  demo.pinch.left.y = 0.54 + lift;
+  demo.pinch.right.y = 0.54 - lift * 0.35;
+}
+
+function canonicalize(hand: Landmark[] | null, mirrorX: boolean): Landmark[] | null {
+  if (!hand) return null;
+  if (!mirrorX) return hand.map((p) => ({ ...p }));
+  return hand.map((p) => ({ ...p, x: 1 - p.x }));
+}
+
+function blendLandmarks(
+  from: Landmark[],
+  to: Landmark[],
+  amount: number,
+): Landmark[] {
+  const n = Math.max(from.length, to.length);
+  const out: Landmark[] = [];
+  for (let i = 0; i < n; i++) {
+    const a = from[Math.min(i, from.length - 1)];
+    const b = to[Math.min(i, to.length - 1)];
+    out.push({
+      x: a.x + (b.x - a.x) * amount,
+      y: a.y + (b.y - a.y) * amount,
+      z: a.z + (b.z - a.z) * amount,
+    });
+  }
+  return out;
+}
+
+function blendPair(
+  state: BlendState,
+  target: { left: Landmark[]; right: Landmark[] },
+  now: number,
+): { left: Landmark[]; right: Landmark[]; done: boolean } {
+  const raw = (now - state.startedAt) / state.duration;
+  const amount = raw >= 1 ? 1 : smooth01(raw);
+  return {
+    left: blendLandmarks(state.fromLeft, target.left, amount),
+    right: blendLandmarks(state.fromRight, target.right, amount),
+    done: raw >= 1,
+  };
+}
+
+function smooth01(tValue: number): number {
+  const x = clamp(tValue, 0, 1);
+  return x * x * (3 - 2 * x);
+}
+
+function pairFromDemo(): { left: Landmark[]; right: Landmark[] } {
+  const d = demo.toLandmarks();
+  return {
+    left: canonicalize(d.left, false)!,
+    right: canonicalize(d.right, false)!,
+  };
+}
+
+function prepareVisualInput(
+  target: { left: Landmark[]; right: Landmark[] } | null,
+  source: VisualSource,
+  now: number,
+): { left: Landmark[]; right: Landmark[] } | null {
+  if (!target) {
+    visualSource = 'none';
+    visualPair = null;
+    blend = null;
+    return null;
+  }
+
+  if (source !== visualSource) {
+    if (visualPair && !prefersReducedMotion) {
+      blend = {
+        fromLeft: visualPair.left.map((p) => ({ ...p })),
+        fromRight: visualPair.right.map((p) => ({ ...p })),
+        startedAt: now,
+        duration: 420,
+      };
+    }
+    visualSource = source;
+  }
+
+  let current = target;
+  if (blend && visualPair) {
+    const blended = blendPair(blend, target, now);
+    current = { left: blended.left, right: blended.right };
+    if (blended.done) blend = null;
+  }
+  visualPair = {
+    left: current.left.map((p) => ({ ...p })),
+    right: current.right.map((p) => ({ ...p })),
+  };
+  return current;
+}
+
+function updateKeyboardPose(dt: number): void {
+  if (inputMode !== 'playground' || spaceFrozen) return;
+  const left = keysDown.has('ArrowLeft') || keysDown.has('KeyA');
+  const right = keysDown.has('ArrowRight') || keysDown.has('KeyD');
+  const up = keysDown.has('ArrowUp') || keysDown.has('KeyW');
+  const down = keysDown.has('ArrowDown') || keysDown.has('KeyS');
+  if (!left && !right && !up && !down) return;
+
+  const shift = keysDown.has('ShiftLeft') || keysDown.has('ShiftRight');
+  const yawDelta = (right ? 1 : 0) - (left ? 1 : 0);
+  const pitchDelta = (down ? 1 : 0) - (up ? 1 : 0);
+  if (shift) {
+    const scaleDelta = (up ? 1 : 0) - (down ? 1 : 0);
+    pose.scale = clamp(pose.scale * (1 + scaleDelta * dt * 0.72), 0.72, 1.38);
+  } else {
+    pose.yaw += yawDelta * dt * 1.75;
+    pose.pitch = clamp(pose.pitch + pitchDelta * dt * 1.25, -0.82, 0.82);
+  }
+  scene.setPose(pose);
+}
+
 function frame(): void {
-  let left = null as ReturnType<typeof demo.toLandmarks>['left'] | null;
-  let right = null as ReturnType<typeof demo.toLandmarks>['right'] | null;
-  let mirrorX = false;
+  const now = performance.now();
+  const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameAt) / 1000));
+  lastFrameAt = now;
+  updateKeyboardPose(dt);
+
+  let targetPair: { left: Landmark[]; right: Landmark[] } | null = null;
+  let targetSource: VisualSource = 'none';
   let meshDriving = false;
 
-  if (inputMode === 'demo') {
-    if (motionCapture || introAttracting) driveMotionCapture(performance.now());
-    const d = demo.toLandmarks();
-    left = d.left;
-    right = d.right;
-    mirrorX = false;
-    demo.syncHandles();
+  if (inputMode === 'playground') {
+    if (motionCapture) driveMotionCapture(now);
+    else if (introAttracting) driveAmbientAttract(now);
+    targetPair = pairFromDemo();
+    targetSource = 'playground';
     meshDriving = true;
   } else if (tracker) {
     const det = tracker.detect(video);
@@ -613,6 +1100,7 @@ function frame(): void {
     lastTipCount = anchor?.activeTips ?? 0;
 
     if (anchor) {
+      cameraHadAnchor = true;
       camLeft = anchor.left;
       camRight = anchor.right;
     } else {
@@ -621,62 +1109,84 @@ function frame(): void {
     }
 
     const resolved = scene.resolveHands(camLeft, camRight);
-    left = resolved.left;
-    right = resolved.right;
-    mirrorX = true;
+    const canonicalLeft = canonicalize(resolved.left, true);
+    const canonicalRight = canonicalize(resolved.right, true);
+    if (canonicalLeft && canonicalRight) {
+      targetPair = { left: canonicalLeft, right: canonicalRight };
+      targetSource = 'camera';
+    } else if (!cameraHadAnchor) {
+      targetPair = pairFromDemo();
+      targetSource = 'playground';
+    }
 
-    const now = performance.now();
     const meshLive = !resolved.held && !resolved.fading && !!anchor;
-    meshDriving = !!(left && right) && (!resolved.fading || resolved.held);
+    meshDriving = !!(targetPair && (targetSource === 'playground' || !resolved.fading || resolved.held));
 
-    if (meshLive && !shareHintShown) {
-      shareHintShown = true;
-      shareHintUntil = now + 6000;
-      setStatus(t('statusShareHint'), t('shortSnapIt'));
-    } else if (now < shareHintUntil) {
-      // keep share hint
-    } else if (!resolved.held && !resolved.fading) {
-      if (!lastHandsSeen || lastTipCount === 0) {
-        setStatus(t('statusShowHand'), t('shortShowHand'));
-      } else if (!anchor && lastHandsSeen >= 1) {
-        setStatus(t('statusSpread'), t('shortSpread'));
-      } else {
-        setStatus(t('statusTracking'), t('shortTracking'));
+    if (!spaceFrozen) {
+      if (meshLive && !shareHintShown) {
+        shareHintShown = true;
+        shareHintUntil = now + 6000;
+        setStatus(t('statusShareHint'), t('shortSnapIt'));
+      } else if (now < shareHintUntil) {
+        // keep share hint
+      } else if (!resolved.held && !resolved.fading) {
+        if (!lastHandsSeen || lastTipCount === 0) {
+          const waitingLong = now - cameraLiveAt > 4200;
+          setStatus(
+            waitingLong ? t('statusNoHands') : t('statusShowHand'),
+            t('shortShowHand'),
+          );
+        } else if (!anchor && lastHandsSeen >= 1) {
+          setStatus(t('statusSpread'), t('shortSpread'));
+        } else {
+          setStatus(t('statusTracking'), t('shortTracking'));
+        }
+      } else if (resolved.fading) {
+        setStatus(t('statusFading'), t('shortFading'));
+      } else if (resolved.held) {
+        setStatus(t('statusHolding'), t('shortHolding'));
       }
-    } else if (resolved.fading) {
-      setStatus(t('statusFading'), t('shortFading'));
-    } else if (resolved.held) {
-      setStatus(t('statusHolding'), t('shortHolding'));
     }
   }
 
-  const { angles, span, flatness } = scene.updateFromHands(left, right, mirrorX);
-  lastAngles = angles.map((a) => a.deg);
+  if (spaceFrozen && frozenPair) {
+    targetPair = frozenPair;
+  }
+
+  const inputPair = prepareVisualInput(targetPair, targetSource, now);
+  const result = scene.updateFromHands(
+    inputPair?.left ?? null,
+    inputPair?.right ?? null,
+    false,
+  );
+  lastAngles = result.angles.map((a) => a.deg);
+  if (inputMode === 'playground') demo.syncHandles(result.endpoints);
 
   if (cameraStarting) {
     setBrandState('loading');
-  } else if (inputMode === 'demo' && introStage) {
+  } else if (inputMode === 'playground' && introStage) {
     setBrandState('intro');
-  } else if (angles.length > 0 && meshDriving) {
+  } else if (result.angles.length > 0 && meshDriving) {
     setBrandState('active');
   } else {
     setBrandState('idle');
   }
 
-  if (angles.length) {
+  if (result.angles.length) {
     const angText =
       chipGuess.classList.contains('active') && !revealed
         ? t('anglesHidden')
-        : `∠ ${angles.map((a) => a.deg.toFixed(0) + '°').join(' · ')}`;
+        : `∠ ${result.angles.map((a) => a.deg.toFixed(0) + '°').join(' · ')}`;
     anglesReadout.textContent = debugTelemetry
-      ? `${angText}  ·  span ${span.toFixed(2)}  ·  flat ${flatness.toFixed(2)}`
+      ? `${angText}  ·  span ${result.span.toFixed(2)}  ·  flat ${result.flatness.toFixed(2)}`
       : angText;
   } else {
     anglesReadout.textContent =
       inputMode === 'camera' ? t('anglesWaiting') : '';
   }
 
-  paintLabels(angles, showAngles && angles.length > 0);
+  paintLabels(result.angles, showAngles && result.angles.length > 0);
+  paintHint();
   scene.render();
   requestAnimationFrame(frame);
 }
@@ -684,15 +1194,23 @@ function frame(): void {
 window.addEventListener('resize', () => {
   scene.resize();
   demo.syncHandles();
+  syncChromeOffsets();
 });
 
 initDynamicStrings();
+statusFull = START_STATUS_FULL;
+statusShort = START_STATUS_SHORT;
 scene.setShadeMode('hybrid');
 scene.setShowWire(true);
+scene.setFormProfile(initialForm);
+scene.setPose(pose);
 setChip(chipAngles, showAngles);
 chipShade.textContent = SHADE_LABEL.hybrid;
 setHudExpanded(defaultHudExpanded);
-setInputMode('demo');
+syncChromeOffsets();
+updateFormChips();
+document.documentElement.dataset.form = initialForm.key;
+setInputMode('playground');
 if (motionCapture) {
   introStage = false;
   introAttracting = false;
@@ -700,13 +1218,11 @@ if (motionCapture) {
   setChip(chipAngles, false);
   setStatus(t('motionHoldLight'), t('motionHoldLight'));
   setBrandState('active');
-} else if (!skipAutoCamera) {
-  setStatus(START_STATUS_FULL, START_STATUS_SHORT);
-  setBrandState('intro');
-  void enableCamera();
 } else {
   setStatus(START_STATUS_FULL, START_STATUS_SHORT);
   setBrandState('intro');
+  paintHint(true);
+  void enableCameraWhenAlreadyGranted();
 }
 scene.resize();
 requestAnimationFrame(frame);
