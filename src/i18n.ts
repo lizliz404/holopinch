@@ -1,7 +1,7 @@
 /**
  * Two-locale i18n for HoloPinch with client-side switching.
- * - Single HTML page; lang detected from URL prefix → localStorage → default en.
- * - setLang() swaps all strings in-place, updates URL prefix via History API.
+ * - Single app shell per locale; lang detected from trailing /zh/ → localStorage → default en.
+ * - setLang() swaps all strings in-place, updates the locale path via History API.
  * - No page reload → no model re-fetch, no WASM re-download.
  */
 
@@ -9,8 +9,17 @@ export type Lang = 'en' | 'zh';
 
 const STORAGE_KEY = 'holopinch-lang';
 
+function isZhPath(pathname: string): boolean {
+  return /(?:^|\/)zh\/?$/.test(pathname);
+}
+
+function appBasePath(pathname: string): string {
+  const withoutLocale = isZhPath(pathname) ? pathname.replace(/zh\/?$/, '') : pathname;
+  return withoutLocale.endsWith('/') ? withoutLocale : `${withoutLocale}/`;
+}
+
 function detectLang(): Lang {
-  if (location.pathname.startsWith('/zh')) return 'zh';
+  if (isZhPath(location.pathname)) return 'zh';
   try {
     const stored = localStorage.getItem(STORAGE_KEY);
     if (stored === 'zh' || stored === 'en') return stored;
@@ -204,8 +213,8 @@ export function setLang(next: Lang): void {
   current = next;
   document.documentElement.lang = next;
   try { localStorage.setItem(STORAGE_KEY, next); } catch { /* ok */ }
-  const path = location.pathname;
-  const canonical = next === 'zh' ? (path.startsWith('/zh') ? path : '/zh' + path) : path.replace(/^\/zh/, '') || '/';
+  const basePath = appBasePath(location.pathname);
+  const canonical = next === 'zh' ? `${basePath}zh/` : basePath;
   // Preserve query (e.g. ?motion=1) and hash — house setLang must not drop location.search
   history.replaceState(null, '', canonical + location.search + location.hash);
   applyDom();

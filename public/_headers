@@ -5,7 +5,7 @@
   X-Frame-Options: DENY
   Permissions-Policy: camera=(self), microphone=()
 
-# SPA locale prefix serves the same shell; mirror root HTML headers.
+# Locale shell uses the same security and cache policy as root HTML.
 /zh
   Cache-Control: no-cache
   X-Content-Type-Options: nosniff
