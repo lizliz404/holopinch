@@ -868,6 +868,7 @@ function releaseFreeze(): void {
 }
 
 window.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (isTextEntryTarget(e.target)) return;
   keysDown.add(e.code);
   if (ownsKey(e)) e.preventDefault();
