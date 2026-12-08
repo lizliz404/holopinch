@@ -4,31 +4,77 @@ import { t } from './i18n';
 export type DemoPinch = {
   left: { x: number; y: number };
   right: { x: number; y: number };
-  /** Pinch opening in normalized units */
   open: number;
-  /** Extra finger spread — grows section richness */
   spread: number;
 };
 
-/**
- * Mouse/touch-draggable two-hand simulator.
- * Drag handles = hand positions; wheel = pinch open; shift+wheel = finger spread.
- * Touch: two-finger vertical = open; two-finger horizontal = spread.
- * Continuous — not two presets.
- */
-export class DemoHands {
-  pinch: DemoPinch = {
-    left: { x: 0.34, y: 0.55 },
-    right: { x: 0.66, y: 0.55 },
-    open: 0.11,
-    spread: 0.55,
+type Point = { x: number; y: number };
+type DragMode = 'left' | 'right' | 'body';
+
+type DragState = {
+  mode: DragMode;
+  pointerId: number;
+  startClient: Point;
+  startLeft: Point;
+  startRight: Point;
+};
+
+type GestureState = {
+  startDistance: number;
+  startMid: Point;
+  startOpen: number;
+  startSpread: number;
+  lastAngle: number;
+};
+
+const MIN_X = 0.07;
+const MAX_X = 0.93;
+const MIN_Y = 0.13;
+const MAX_Y = 0.84;
+const MIN_SPAN = 0.14;
+const MAX_SPAN = 0.58;
+
+function clamp01Point(p: Point): Point {
+  return {
+    x: Math.min(MAX_X, Math.max(MIN_X, p.x)),
+    y: Math.min(MAX_Y, Math.max(MIN_Y, p.y)),
   };
+}
+
+function distance(a: Point, b: Point): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function clonePinch(pinch: DemoPinch): DemoPinch {
+  return {
+    left: { ...pinch.left },
+    right: { ...pinch.right },
+    open: pinch.open,
+    spread: pinch.spread,
+  };
+}
+
+export class PlaygroundHands {
+  pinch: DemoPinch = {
+    left: { x: 0.33, y: 0.54 },
+    right: { x: 0.67, y: 0.54 },
+    open: 0.12,
+    spread: 0.62,
+  };
+
+  pointMapper: ((clientX: number, clientY: number) => Point | null) | null = null;
+  onUserAction: ((kind: 'pointer' | 'touch' | 'wheel') => void) | null = null;
+  onSpin: ((deltaRadians: number) => void) | null = null;
 
   private root: HTMLElement;
   private handles: { el: HTMLElement; side: 'left' | 'right' }[] = [];
-  private dragging: { side: 'left' | 'right'; pointerId: number } | null = null;
-  private pointers = new Map<number, { x: number; y: number }>();
-  private twoFingerLast: { x: number; y: number } | null = null;
+  private pointers = new Map<number, Point>();
+  private drag: DragState | null = null;
+  private gesture: GestureState | null = null;
+  private projected: { left: Point | null; right: Point | null } = {
+    left: null,
+    right: null,
+  };
   enabled = true;
 
   constructor(root: HTMLElement) {
@@ -36,16 +82,124 @@ export class DemoHands {
     this.mountHandles();
   }
 
-  private midpoint(): { x: number; y: number } | null {
-    if (this.pointers.size < 2) return null;
-    let sx = 0;
-    let sy = 0;
-    for (const p of this.pointers.values()) {
-      sx += p.x;
-      sy += p.y;
+  get interacting(): boolean {
+    return this.pointers.size > 0;
+  }
+
+  snapshot(): DemoPinch {
+    return clonePinch(this.pinch);
+  }
+
+  restore(snapshot: DemoPinch): void {
+    this.pinch = clonePinch(snapshot);
+    this.clampPinch();
+    this.syncHandles();
+  }
+
+  applyShape(shape: { span: number; open: number; spread: number }): void {
+    this.setSpan(shape.span);
+    this.pinch.open = Math.min(0.35, Math.max(0.03, shape.open));
+    this.pinch.spread = Math.min(1.2, Math.max(0.15, shape.spread));
+    this.clampPinch();
+    this.syncHandles();
+  }
+
+  setSpan(span: number): void {
+    const next = Math.min(MAX_SPAN, Math.max(MIN_SPAN, span));
+    const cx = (this.pinch.left.x + this.pinch.right.x) * 0.5;
+    const cy = (this.pinch.left.y + this.pinch.right.y) * 0.5;
+    let dx = this.pinch.right.x - this.pinch.left.x;
+    let dy = this.pinch.right.y - this.pinch.left.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-4) {
+      dx = 1;
+      dy = 0;
+    } else {
+      dx /= len;
+      dy /= len;
     }
-    const n = this.pointers.size;
-    return { x: sx / n, y: sy / n };
+    this.pinch.left = clamp01Point({ x: cx - dx * next * 0.5, y: cy - dy * next * 0.5 });
+    this.pinch.right = clamp01Point({ x: cx + dx * next * 0.5, y: cy + dy * next * 0.5 });
+  }
+
+  span(): number {
+    return distance(this.pinch.left, this.pinch.right);
+  }
+
+  private normalize(clientX: number, clientY: number): Point {
+    const mapped = this.pointMapper?.(clientX, clientY);
+    if (mapped) return clamp01Point(mapped);
+    const rect = this.root.getBoundingClientRect();
+    return clamp01Point({
+      x: (clientX - rect.left) / Math.max(rect.width, 1),
+      y: (clientY - rect.top) / Math.max(rect.height, 1),
+    });
+  }
+
+  private handleScreen(side: 'left' | 'right'): Point {
+    const projected = this.projected[side];
+    if (projected) return projected;
+    const rect = this.root.getBoundingClientRect();
+    return {
+      x: this.pinch[side].x * rect.width,
+      y: this.pinch[side].y * rect.height,
+    };
+  }
+
+  private chooseMode(x: number, y: number): DragMode {
+    const rect = this.root.getBoundingClientRect();
+    const dl = this.handleScreen('left');
+    const dr = this.handleScreen('right');
+    const hitRadius = Math.max(88, Math.min(150, rect.width * 0.11));
+    const leftDist = Math.hypot(x - dl.x, y - dl.y);
+    const rightDist = Math.hypot(x - dr.x, y - dr.y);
+    if (leftDist < hitRadius && leftDist <= rightDist) return 'left';
+    if (rightDist < hitRadius) return 'right';
+    return 'body';
+  }
+
+  private isChromeTarget(target: HTMLElement | null): boolean {
+    if (!target) return false;
+    if (target.classList.contains('demo-handle')) return false;
+    return !!target.closest(
+      'button,input,label,select,textarea,a,#hud,#about-panel,#about-backdrop,#toast',
+    );
+  }
+
+  private capturePointer(e: PointerEvent): void {
+    try {
+      (e.target as Element | null)?.setPointerCapture?.(e.pointerId);
+    } catch {
+      /* pointer capture is best-effort */
+    }
+  }
+
+  private beginDrag(e: PointerEvent, mode: DragMode): void {
+    this.drag = {
+      mode,
+      pointerId: e.pointerId,
+      startClient: { x: e.clientX, y: e.clientY },
+      startLeft: { ...this.pinch.left },
+      startRight: { ...this.pinch.right },
+    };
+    for (const h of this.handles) {
+      h.el.classList.toggle('dragging', h.side === mode);
+    }
+  }
+
+  private beginGesture(): void {
+    const pts = [...this.pointers.values()];
+    if (pts.length < 2) return;
+    const [a, b] = pts;
+    this.drag = null;
+    this.gesture = {
+      startDistance: Math.max(distance(a, b), 1),
+      startMid: { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 },
+      startOpen: this.pinch.open,
+      startSpread: this.pinch.spread,
+      lastAngle: Math.atan2(b.y - a.y, b.x - a.x),
+    };
+    for (const h of this.handles) h.el.classList.remove('dragging');
   }
 
   private mountHandles(): void {
@@ -60,14 +214,12 @@ export class DemoHands {
       el.addEventListener('pointerdown', (e: PointerEvent) => {
         if (!this.enabled) return;
         e.preventDefault();
+        e.stopPropagation();
+        this.capturePointer(e);
         this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-        if (this.pointers.size === 1) {
-          this.dragging = { side, pointerId: e.pointerId };
-          el.setPointerCapture(e.pointerId);
-        } else {
-          this.dragging = null;
-          this.twoFingerLast = this.midpoint();
-        }
+        this.onUserAction?.(e.pointerType === 'touch' ? 'touch' : 'pointer');
+        if (this.pointers.size === 1) this.beginDrag(e, side);
+        else this.beginGesture();
       });
     }
 
@@ -75,27 +227,17 @@ export class DemoHands {
       'pointerdown',
       (e: PointerEvent) => {
         if (!this.enabled) return;
-        const t = e.target as HTMLElement | null;
-        if (t?.classList.contains('demo-handle')) return;
-        // Only capture stage gestures — ignore HUD / buttons
-        if (t && t !== this.root && !t.closest('#overlay')) {
-          const tag = t.tagName;
-          if (
-            tag === 'BUTTON' ||
-            tag === 'INPUT' ||
-            tag === 'LABEL' ||
-            t.closest('#hud') ||
-            t.closest('#about-panel') ||
-            t.closest('#btn-about')
-          ) {
-            return;
-          }
-        }
+        const target = e.target as HTMLElement | null;
+        if (this.isChromeTarget(target)) return;
         e.preventDefault();
+        this.capturePointer(e);
         this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-        if (this.pointers.size >= 2) {
-          this.dragging = null;
-          this.twoFingerLast = this.midpoint();
+        this.onUserAction?.(e.pointerType === 'touch' ? 'touch' : 'pointer');
+        if (this.pointers.size === 1) {
+          const rect = this.root.getBoundingClientRect();
+          this.beginDrag(e, this.chooseMode(e.clientX - rect.left, e.clientY - rect.top));
+        } else {
+          this.beginGesture();
         }
       },
       { passive: false },
@@ -104,41 +246,16 @@ export class DemoHands {
     window.addEventListener(
       'pointermove',
       (e: PointerEvent) => {
-        if (!this.enabled) return;
-        if (!this.pointers.has(e.pointerId)) return;
+        if (!this.enabled || !this.pointers.has(e.pointerId)) return;
         this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-        if (this.pointers.size >= 2) {
+        if (this.pointers.size >= 2 && this.gesture) {
           e.preventDefault();
-          const mid = this.midpoint();
-          if (!mid || !this.twoFingerLast) {
-            this.twoFingerLast = mid;
-            return;
-          }
-          const rect = this.root.getBoundingClientRect();
-          const dx = mid.x - this.twoFingerLast.x;
-          const dy = mid.y - this.twoFingerLast.y;
-          this.twoFingerLast = mid;
-          // Vertical → open (same range as wheel: 0.03–0.35)
-          this.pinch.open = Math.min(
-            0.35,
-            Math.max(0.03, this.pinch.open + (-dy / Math.max(rect.height, 1)) * 0.4),
-          );
-          // Horizontal → spread (same range as shift+wheel: 0.15–1.2)
-          this.pinch.spread = Math.min(
-            1.2,
-            Math.max(0.15, this.pinch.spread + (dx / Math.max(rect.width, 1)) * 1.0),
-          );
+          this.updateGesture();
           return;
         }
-
-        if (this.dragging && this.dragging.pointerId === e.pointerId) {
-          const rect = this.root.getBoundingClientRect();
-          const x = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-          const y = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
-          this.pinch[this.dragging.side] = { x, y };
-          this.syncHandles();
-        }
+        if (!this.drag || this.drag.pointerId !== e.pointerId) return;
+        e.preventDefault();
+        this.updateDrag(e);
       },
       { passive: false },
     );
@@ -146,14 +263,10 @@ export class DemoHands {
     const endPointer = (e: PointerEvent) => {
       if (!this.pointers.has(e.pointerId)) return;
       this.pointers.delete(e.pointerId);
-      if (this.dragging?.pointerId === e.pointerId) {
-        this.dragging = null;
-      }
-      if (this.pointers.size < 2) {
-        this.twoFingerLast = null;
-      } else {
-        this.twoFingerLast = this.midpoint();
-      }
+      if (this.drag?.pointerId === e.pointerId) this.drag = null;
+      for (const h of this.handles) h.el.classList.remove('dragging');
+      if (this.pointers.size >= 2) this.beginGesture();
+      else this.gesture = null;
     };
     window.addEventListener('pointerup', endPointer);
     window.addEventListener('pointercancel', endPointer);
@@ -163,23 +276,84 @@ export class DemoHands {
       (e) => {
         if (!this.enabled) return;
         e.preventDefault();
+        this.onUserAction?.('wheel');
         const dir = e.deltaY > 0 ? -1 : 1;
-        if (e.shiftKey) {
-          this.pinch.spread = Math.min(
-            1.2,
-            Math.max(0.15, this.pinch.spread + dir * 0.04),
-          );
+        if (e.altKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+          const horizontal = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+          this.setSpan(this.span() + (horizontal > 0 ? -0.018 : 0.018));
+        } else if (e.shiftKey) {
+          this.pinch.spread = Math.min(1.2, Math.max(0.15, this.pinch.spread + dir * 0.04));
         } else {
-          this.pinch.open = Math.min(
-            0.35,
-            Math.max(0.03, this.pinch.open + dir * 0.01),
-          );
+          this.pinch.open = Math.min(0.35, Math.max(0.03, this.pinch.open + dir * 0.01));
         }
+        this.syncHandles();
       },
       { passive: false },
     );
 
     this.syncHandles();
+  }
+
+  private updateDrag(e: PointerEvent): void {
+    if (!this.drag) return;
+    if (this.drag.mode === 'body') {
+      const start = this.normalize(this.drag.startClient.x, this.drag.startClient.y);
+      const now = this.normalize(e.clientX, e.clientY);
+      const dx = now.x - start.x;
+      const dy = now.y - start.y;
+      this.pinch.left = clamp01Point({
+        x: this.drag.startLeft.x + dx,
+        y: this.drag.startLeft.y + dy,
+      });
+      this.pinch.right = clamp01Point({
+        x: this.drag.startRight.x + dx,
+        y: this.drag.startRight.y + dy,
+      });
+    } else {
+      this.pinch[this.drag.mode] = this.normalize(e.clientX, e.clientY);
+    }
+    this.clampPinch();
+    this.syncHandles();
+  }
+
+  private updateGesture(): void {
+    if (!this.gesture) return;
+    const pts = [...this.pointers.values()];
+    if (pts.length < 2) return;
+    const [a, b] = pts;
+    const dist = Math.max(distance(a, b), 1);
+    this.setSpan(this.span() * (dist / this.gesture.startDistance));
+    this.gesture.startDistance = dist;
+
+    const rect = this.root.getBoundingClientRect();
+    const mid = { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 };
+    const dx = mid.x - this.gesture.startMid.x;
+    const dy = mid.y - this.gesture.startMid.y;
+    this.pinch.open = Math.min(
+      0.35,
+      Math.max(0.03, this.gesture.startOpen + (-dy / Math.max(rect.height, 1)) * 0.42),
+    );
+    this.pinch.spread = Math.min(
+      1.2,
+      Math.max(0.15, this.gesture.startSpread + (dx / Math.max(rect.width, 1)) * 0.9),
+    );
+
+    const angle = Math.atan2(b.y - a.y, b.x - a.x);
+    let delta = angle - this.gesture.lastAngle;
+    if (delta > Math.PI) delta -= Math.PI * 2;
+    if (delta < -Math.PI) delta += Math.PI * 2;
+    this.gesture.lastAngle = angle;
+    if (Math.abs(delta) > 0.002) this.onSpin?.(delta);
+    this.clampPinch();
+    this.syncHandles();
+  }
+
+  private clampPinch(): void {
+    this.pinch.left = clamp01Point(this.pinch.left);
+    this.pinch.right = clamp01Point(this.pinch.right);
+    const span = this.span();
+    if (span < MIN_SPAN) this.setSpan(MIN_SPAN);
+    if (span > MAX_SPAN) this.setSpan(MAX_SPAN);
   }
 
   setEnabled(on: boolean): void {
@@ -188,28 +362,26 @@ export class DemoHands {
       h.el.style.display = on ? 'block' : 'none';
     }
     if (!on) {
-      this.dragging = null;
+      this.drag = null;
+      this.gesture = null;
       this.pointers.clear();
-      this.twoFingerLast = null;
+      for (const h of this.handles) h.el.classList.remove('dragging');
     }
   }
 
-  syncHandles(): void {
+  syncHandles(projected?: { left: Point | null; right: Point | null }): void {
+    if (projected) this.projected = projected;
     const rect = this.root.getBoundingClientRect();
     for (const h of this.handles) {
-      const p = this.pinch[h.side];
-      h.el.style.left = `${p.x * rect.width}px`;
-      h.el.style.top = `${p.y * rect.height}px`;
+      const p = this.projected[h.side] ?? {
+        x: this.pinch[h.side].x * rect.width,
+        y: this.pinch[h.side].y * rect.height,
+      };
+      h.el.style.transform = `translate3d(${p.x}px, ${p.y}px, 0) translate(-50%, -50%)`;
     }
   }
 
-  /**
-   * Synthetic 21-landmark hands. Finger tips fan with `spread` so section
-   * shape continuously changes — pulling hands apart + spreading fingers
-   * grows the solid from card-thin → crystal bar → fuller prism.
-   */
   toLandmarks(timeMs = performance.now()): { left: Landmark[]; right: Landmark[] } {
-    // Subtle breath so demo never looks frozen
     const breath = Math.sin(timeMs * 0.002) * 0.004;
 
     const mk = (cx: number, cy: number, side: 1 | -1): Landmark[] => {
@@ -220,36 +392,27 @@ export class DemoHands {
       }));
       const open = this.pinch.open + breath;
       const sp = this.pinch.spread;
-
-      // Palm-ish base
-      pts[0] = { x: cx - side * 0.01, y: cy + open * 0.15, z: 0.01 };
-
-      // Thumb tip below-ish, index up — framing gesture
-      pts[4] = {
-        x: cx - side * open * 0.15 * sp,
-        y: cy + open * 0.55,
-        z: 0.0,
-      };
-      pts[8] = {
-        x: cx + side * open * 0.05,
-        y: cy - open * 0.55,
-        z: -0.01,
-      };
-      pts[12] = {
-        x: cx + side * open * 0.35 * sp,
-        y: cy - open * 0.35 * sp,
-        z: -0.02 * sp,
-      };
-      pts[16] = {
-        x: cx + side * open * 0.5 * sp,
-        y: cy - open * 0.05,
-        z: -0.025 * sp,
-      };
+      const rx = open * (0.48 + sp * 0.16);
+      const ry = open * (0.82 + sp * 0.1);
+      const angles = [-45, 45, 135, -135];
+      // Saddle depth keeps the playground volumetric instead of collapsing into a flat quad.
+      const depthSlots = [-0.036, 0.04, -0.03, 0.026];
+      const slots = [4, 8, 12, 16];
+      for (let i = 0; i < slots.length; i++) {
+        const a = (angles[i] * Math.PI) / 180;
+        const depth = depthSlots[i] * (1.25 + sp * 1.35);
+        pts[slots[i]] = {
+          x: cx + Math.cos(a) * rx * side,
+          y: cy + Math.sin(a) * ry,
+          z: depth + Math.sin(timeMs * 0.0012 + i * 1.4) * 0.004,
+        };
+      }
       pts[20] = {
-        x: cx + side * open * 0.4 * sp,
-        y: cy + open * 0.25 * sp,
-        z: -0.015 * sp,
+        x: cx - side * rx * 0.55,
+        y: cy + ry * 0.72,
+        z: -0.018 * sp,
       };
+      pts[0] = { x: cx, y: cy + open * 0.32, z: 0.018 * sp };
       return pts;
     };
 
@@ -259,3 +422,5 @@ export class DemoHands {
     };
   }
 }
+
+export { PlaygroundHands as DemoHands };

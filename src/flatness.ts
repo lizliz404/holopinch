@@ -91,8 +91,8 @@ export function deriveMaterialParams(opts: {
     coplanar * 0.55 + (1 - spanTerm) * 0.25 + (1 - depthTerm) * 0.2;
   const flatness = THREE.MathUtils.clamp(raw, 0, 1);
 
-  const opacity = THREE.MathUtils.lerp(0.55, 1.0, flatness);
-  const filmMix = THREE.MathUtils.lerp(0.45, 0.95, flatness);
+  const opacity = THREE.MathUtils.lerp(0.46, 0.82, flatness);
+  const filmMix = THREE.MathUtils.lerp(0.34, 0.76, flatness);
   // Schmitt triggers so near-threshold poses don't flip topology every frame.
   const prevW = opts.prev?.internalWires ?? flatness < 0.65;
   const prevP = opts.prev?.usePerimeterOnly ?? flatness > 0.75;
