@@ -9,22 +9,12 @@
       content="Sculpt a living hologram in your browser with mouse, touch, keyboard, or camera hand-tracking. MediaPipe + WebGL. Free, no app, no account."
     />
     <link rel="canonical" href="https://brainrush.run/holopinch/" />
-    <link rel="alternate" hreflang="en" href="https://brainrush.run/holopinch/" />
-    <link rel="alternate" hreflang="zh" href="https://brainrush.run/holopinch/zh/" />
-    <link rel="alternate" hreflang="x-default" href="https://brainrush.run/holopinch/" />
-    <meta name="robots" content="index,follow" />
+    <meta name="robots" content="noindex, follow" />
     <meta name="theme-color" content="#0a0a0c" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg?v=20260801b" />
     <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png?v=20260801b" />
     <link rel="icon" href="./favicon.ico?v=20260801b" sizes="any" />
     <link rel="apple-touch-icon" href="./apple-touch-icon.png?v=20260801b" />
-
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;600;800&display=swap"
-      rel="stylesheet"
-    />
 
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="HoloPinch" />
@@ -145,7 +135,7 @@
     </script>
     <!-- GA4: production hostname only; local and preview verification stay clean -->
     <script>
-      if (location.hostname === 'brainrush.run') {
+      if (location.hostname === 'brainrush.run' && window.self === window.top) {
         const ga = document.createElement('script');
         ga.async = true;
         ga.src = 'https://www.googletagmanager.com/gtag/js?id=G-TXVLTJJ878';
