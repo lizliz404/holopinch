@@ -15,19 +15,6 @@ function replaceOnce(input, from, to, label) {
 
 let zh = html;
 zh = replaceOnce(zh, '<html lang="en">', '<html lang="zh">', 'html lang');
-zh = replaceOnce(
-  zh,
-  '<link rel="canonical" href="https://brainrush.run/holopinch/" />',
-  '<link rel="canonical" href="https://brainrush.run/holopinch/zh/" />',
-  'canonical link',
-);
-zh = replaceOnce(
-  zh,
-  '<meta property="og:url" content="https://brainrush.run/holopinch/" />',
-  '<meta property="og:url" content="https://brainrush.run/holopinch/zh/" />',
-  'og:url',
-);
-
 zh = zh.replace(/(href|src)="\.\//g, '$1="../');
 
 await mkdir(join(dist, 'zh'), { recursive: true });

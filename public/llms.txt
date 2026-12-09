@@ -10,7 +10,7 @@
 - Stack: Vite + TypeScript + MediaPipe HandLandmarker + WebGL + three.js (static assets on Cloudflare Workers)
 - Price: free; no install, no account
 - Data: camera stays local in the browser; no backend
-- Languages: English (default), Chinese at `/holopinch/zh/`
+- Languages: English (default canonical page), Chinese runtime inside the noindexed embedded game service
 
 ## How it works
 
@@ -22,8 +22,6 @@
 ## Links
 
 - Play: https://brainrush.run/holopinch/
-- Chinese: https://brainrush.run/holopinch/zh/
-- Sitemap: https://brainrush.run/holopinch/sitemap.xml
 - GitHub: https://github.com/lizliz404/holopinch
 - Maker: https://lizliz.xyz/
 
